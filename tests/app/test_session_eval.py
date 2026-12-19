@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+
+
+from tests.app import _builders
+from ttt.app import session_eval
+
+
+def measure(*, n_docs=3, losses=(1.0,), **kwargs):
+    wiring = _builders.Wiring(losses=losses)
+    rows = session_eval.session_perplexity(
+        docs=_builders.docs(n_docs),
+        compute=wiring.compute,
+        fast_weights=wiring.fast_weights,
+        **kwargs,
+    )
+    return rows, wiring
+
+
+class TestItemRows:
+    def test_one_row_per_document_at_a_single_slice(self):
+        rows, _ = measure(n_docs=3)
+
+        assert len(rows) == 3
+
+    def test_one_row_per_slice(self):
+        rows, _ = measure(n_docs=2, n_slices=4)
+
+        assert len(rows) == 8
+
+    def test_positions_are_sequential_across_the_whole_session(self):
+        rows, _ = measure(n_docs=2, n_slices=2)
+
+        assert [row.position for row in rows] == [0, 1, 2, 3]
+
+
+    def test_the_slices_partition_the_document(self):
+        rows, _ = measure(n_docs=1, n_slices=4)
+
+        assert sum(row.n_tokens for row in rows) == 8
+
+
+class TestResetLadder:
+    def test_by_default_the_carry_restarts_at_each_document(self):
+        rows, _ = measure(n_docs=3, reset_between_docs=True)
+
+        assert len({row.state_ratio for row in rows}) == 1
+
+    def test_persisting_across_documents_compounds_the_carry(self):
+        rows, _ = measure(n_docs=3, reset_between_docs=False)
+
+        assert rows[0].state_ratio < rows[1].state_ratio < rows[2].state_ratio
+
+    def test_resetting_between_items_isolates_within_item_adaptation(self):
+        rows, _ = measure(n_docs=1, n_slices=4, reset_between_items=True)
+
+        assert len({row.state_ratio for row in rows}) == 1
+
+    def test_persisting_across_items_compounds_within_a_document(self):
+        rows, _ = measure(n_docs=1, n_slices=4, reset_between_items=False)
+
+        assert rows[0].state_ratio < rows[-1].state_ratio
+
+    def test_a_frozen_fast_weight_leaves_no_state(self):
+        rows, _ = measure(n_docs=2, evolve=False)
+
+        assert [row.state_ratio for row in rows] == [0.0, 0.0]
+
+
+def test_an_empty_document_list_measures_nothing():
+    rows, _ = measure(n_docs=0)
+
+    assert rows == ()
+
+
+def test_it_never_leaves_a_backward_pending():
+    _, wiring = measure(n_docs=3)
+
+    assert wiring.compute.backwards == []

@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from tests.app import _builders
+from ttt.app import eval_loop
+from ttt.core.types import (
+    COLD_CARRY,
+    COLD_CARRY_OFF,
+    FRESH,
+    LORA_ONLY,
+    SliceRow,
+)
+
+SLICES = 4
+
+# Cycle length coprime with the slice count, so each document lands on a
+# different offset and a subset mean is distinguishable from the pool mean.
+
+
+def measure(*, n_docs=2, n_slices=SLICES, losses=(1.0, 0.9, 0.8, 0.7)):
+    wiring = _builders.Wiring(losses=losses)
+    report = eval_loop.evaluate(
+        docs=_builders.docs(n_docs),
+        compute=wiring.compute,
+        fast_weights=wiring.fast_weights,
+        n_slices=n_slices,
+    )
+    return report, wiring
+
+
+class TestZeroSeedPass:
+    def test_it_measures_four_regimes_per_document(self):
+        report, _ = measure(n_docs=2)
+
+        assert len(report.rows) == 8
+
+    def test_the_regimes_are_the_cold_quartet(self):
+        report, _ = measure()
+
+        assert {row.regime for row in report.rows} == {
+            COLD_CARRY,
+            COLD_CARRY_OFF,
+            LORA_ONLY,
+            FRESH,
+        }
+
+
+    def test_only_the_fresh_regime_disables_lora(self):
+        _, wiring = measure(n_docs=1, n_slices=SLICES)
+
+        assert wiring.compute.eval_lora_flags.count(False) == SLICES
+
+    def test_no_evaluation_forward_leaves_a_backward_pending(self):
+        _, wiring = measure()
+
+        assert wiring.compute.backwards == []
+
+    def test_it_reports_every_budgeted_aggregate(self):
+        report, _ = measure()
+
+        assert set(report.metrics) == {
+            "eval/carry_ppl",
+            "eval/carry_off_ppl",
+            "eval/lora_only_ppl",
+            "eval/fresh_ppl",
+            "eval/gap_lora",
+            "eval/gap_within",
+            "eval/gap_between",
+            "eval/gap_total",
+            "eval/state_ratio_final",
+            *(f"eval/carry_gain_slice_{index}" for index in range(1, SLICES)),
+            "eval/carry_gain_trend",
+        }
+
+    def test_the_gaps_decompose_additively(self):
+        report, _ = measure()
+        gaps = report.metrics
+
+        assert gaps["eval/gap_lora"] + gaps["eval/gap_within"] + gaps[
+            "eval/gap_between"
+        ] == pytest.approx(gaps["eval/gap_total"])
+
+    def test_carry_off_resets_once_per_extra_slice(self):
+        _, one = measure(n_docs=1, n_slices=1)
+        _, four = measure(n_docs=1, n_slices=4)
+        resets = [w.fast_weights.events.count("reset_carry") for w in (one, four)]
+
+        assert resets[1] - resets[0] == 3
+
+    def test_carry_persists_across_slices(self):
+        report, _ = measure(n_docs=1)
+        carry_row = next(r for r in report.rows if r.regime == COLD_CARRY)
+        off_row = next(r for r in report.rows if r.regime == COLD_CARRY_OFF)
+
+        assert carry_row.state_ratio_final > off_row.state_ratio_final
+
+    def test_a_frozen_fast_weight_leaves_no_state(self):
+        report, _ = measure(n_docs=1)
+        fresh = next(r for r in report.rows if r.regime == FRESH)
+
+        assert fresh.state_ratio_final == 0.0
+
+    def test_it_covers_every_token_of_a_document(self):
+        report, _ = measure(n_docs=1)
+        row = next(r for r in report.rows if r.regime == COLD_CARRY)
+
+        assert row.n_tokens == 8
+
+
+class TestStateRestoration:
+    def test_it_puts_back_the_carry_it_found(self):
+        wiring = _builders.Wiring()
+        wiring.fast_weights.set_mode(evolve=True, session=True)
+        wiring.fast_weights.stage(8)
+        wiring.fast_weights.advance_carry()
+        before = wiring.fast_weights.state_ratio()
+
+        eval_loop.evaluate(
+            docs=_builders.docs(2),
+            compute=wiring.compute,
+            fast_weights=wiring.fast_weights,
+            n_slices=SLICES,
+        )
+
+        assert wiring.fast_weights.state_ratio() == pytest.approx(before)
+
+    def test_it_restores_even_when_a_measurement_raises(self):
+        wiring = _builders.Wiring()
+        wiring.fast_weights.set_mode(evolve=True, session=True)
+        wiring.fast_weights.stage(8)
+        wiring.fast_weights.advance_carry()
+        before = wiring.fast_weights.state_ratio()
+
+        with pytest.raises(ZeroDivisionError):
+            eval_loop.evaluate(
+                docs=_builders.docs(1),
+                compute=_Exploding(),
+                fast_weights=wiring.fast_weights,
+                n_slices=SLICES,
+            )
+
+        assert wiring.fast_weights.state_ratio() == pytest.approx(before)
+
+    def test_it_leaves_the_fast_weight_thawed_for_the_training_loop(self):
+        _, wiring = measure()
+
+        assert wiring.fast_weights.evolve
+
+
+class _Exploding:
+    def eval_loss(self, token_ids, *, lora: bool = True):
+        raise ZeroDivisionError("measurement blew up")
+
+
+class TestSliceRows:
+    def test_it_keeps_one_row_per_doc_regime_and_slice(self):
+        report, _ = measure(n_docs=2, n_slices=SLICES)
+
+        assert len(report.slices) == 2 * 4 * SLICES
+
+    def test_slice_indices_run_in_order_per_doc_and_regime(self):
+        report, _ = measure(n_docs=1, n_slices=SLICES)
+        indices = [s.slice_index for s in report.slices if s.regime == COLD_CARRY]
+
+        assert indices == list(range(SLICES))
+
+
+class TestPerSourceSummaries:
+    def test_it_summarises_each_source(self):
+        report, _ = measure(n_docs=4)
+
+        assert [s.source for s in report.summaries] == list(_builders.SOURCES)
+
+
+def test_an_empty_holdout_reports_nothing():
+    report, _ = measure(n_docs=0)
+
+    assert (report.rows, report.metrics, report.summaries) == ((), {}, ())
+
+
+def test_a_diverged_loss_becomes_an_infinite_perplexity():
+    report, _ = measure(n_docs=1, losses=(1e6,))
+
+    assert math.isinf(report.metrics["eval/carry_ppl"])
+
+
+def _slice(regime, index, ppl, doc=0):
+    return SliceRow(doc_idx=doc, source="alpha", regime=regime, slice_index=index, n_tokens=10, ppl=ppl)
+
+
+def test_the_carry_gain_is_reset_minus_carried_at_each_slice():
+    slices = [_slice(COLD_CARRY_OFF, i, 10.0) for i in range(4)] + [
+        _slice(COLD_CARRY, i, 10.0 - i) for i in range(4)
+    ]
+
+    gains = eval_loop.carry_by_position(slices)
+
+    assert [gains[f"eval/carry_gain_slice_{i}"] for i in (1, 2, 3)] == pytest.approx([1.0, 2.0, 3.0])
+
+
+def test_the_first_slice_has_no_carry_gain():
+    slices = [_slice(COLD_CARRY_OFF, i, 10.0) for i in range(4)] + [
+        _slice(COLD_CARRY, i, 9.0) for i in range(4)
+    ]
+
+    assert "eval/carry_gain_slice_0" not in eval_loop.carry_by_position(slices)
+
+
+def test_a_carry_that_helps_more_later_has_a_positive_trend():
+    slices = [_slice(COLD_CARRY_OFF, i, 10.0) for i in range(7)] + [
+        _slice(COLD_CARRY, i, 10.0 - 0.5 * i) for i in range(7)
+    ]
+
+    assert eval_loop.carry_by_position(slices)["eval/carry_gain_trend"] == pytest.approx(2.0)

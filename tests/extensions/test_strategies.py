@@ -1,0 +1,115 @@
+"""Behaviour specific to each strategy, beyond the shared contract."""
+
+from __future__ import annotations
+
+import pytest
+
+from ttt.extensions.strategies import HYBRID, MIXED, Hybrid, Mixed
+from tests.extensions import _builders
+from ttt.adapters.numpy_rng import NumpyRng
+
+
+def test_a_doc_below_the_carry_threshold_is_one_whole_item():
+    assert HYBRID.slices_for(HYBRID.carry_min_tokens - 1) == 1
+
+
+def test_a_doc_at_the_carry_threshold_is_sliced():
+    assert HYBRID.slices_for(HYBRID.carry_min_tokens) >= HYBRID.slices_min
+
+
+def test_slice_count_is_capped_at_slices_max():
+    assert HYBRID.slices_for(10_000_000) == HYBRID.slices_max
+
+
+def test_a_carry_threshold_below_the_minimum_slicing_is_an_error():
+    with pytest.raises(ValueError, match="carry_min_tokens"):
+        Hybrid(carry_min_tokens=500, slice_min_tokens=1000, slices_min=2)
+
+
+def test_every_hybrid_slice_meets_the_minimum_token_count():
+    lengths = [HYBRID.carry_min_tokens * 4] * 20
+    sources = _builders.sources_for(lengths, seed=9)
+
+    sessions = HYBRID.build(lengths, sources, NumpyRng(5))
+
+    assert all(
+        item.n_tokens >= HYBRID.slice_min_tokens
+        for session in sessions
+        for item in session.items
+    )
+
+
+def test_hybrid_puts_exactly_one_doc_in_each_session():
+    lengths = _builders.doc_lengths(30, seed=8)
+    sources = _builders.sources_for(lengths, seed=9)
+
+    sessions = HYBRID.build(lengths, sources, NumpyRng(5))
+
+    assert all(len(set(session.doc_indices)) == 1 for session in sessions)
+
+
+def _boundaries(sessions, sources):
+    """(same-source, switched) counts over consecutive documents in a session."""
+    same = switched = 0
+    for session in sessions:
+        docs = list(dict.fromkeys(item.doc_idx for item in session.items))
+        for a, b in zip(docs, docs[1:]):
+            if sources[a] == sources[b]:
+                same += 1
+            else:
+                switched += 1
+    return same, switched
+
+
+MIX_LENGTHS = _builders.doc_lengths(600, seed=21)
+MIX_SOURCES = _builders.sources_for(MIX_LENGTHS, seed=22)
+
+
+def test_mixed_uses_every_document_exactly_once():
+    sessions = MIXED.build(MIX_LENGTHS, MIX_SOURCES, NumpyRng(3))
+
+    firsts = [
+        doc_idx
+        for session in sessions
+        for doc_idx in dict.fromkeys(item.doc_idx for item in session.items)
+    ]
+    assert sorted(firsts) == list(range(len(MIX_LENGTHS)))
+
+
+def test_mixed_builds_as_many_items_as_it_counts():
+    sessions = MIXED.build(MIX_LENGTHS, MIX_SOURCES, NumpyRng(3))
+
+    assert sum(len(session.items) for session in sessions) == MIXED.count(MIX_LENGTHS)
+
+
+def test_mixed_caps_a_session_at_docs_per_session_documents():
+    sessions = MIXED.build(MIX_LENGTHS, MIX_SOURCES, NumpyRng(3))
+
+    assert max(len({item.doc_idx for item in s.items}) for s in sessions) == 5
+
+
+def test_mixed_keeps_the_source_at_about_the_configured_share():
+    same, switched = _boundaries(
+        MIXED.build(MIX_LENGTHS, MIX_SOURCES, NumpyRng(3)), MIX_SOURCES
+    )
+
+    assert 0.4 < same / (same + switched) < 0.6
+
+
+@pytest.mark.parametrize("share, other_kind", [(1.0, 1), (0.0, 0)])
+def test_a_share_of_one_or_zero_switches_kind_only_when_a_source_runs_out(share, other_kind):
+    sessions = Mixed(same_source_share=share).build(
+        MIX_LENGTHS[:60], MIX_SOURCES[:60], NumpyRng(4)
+    )
+    same, switched = _boundaries(sessions, MIX_SOURCES[:60])
+
+    assert (same, switched)[other_kind] <= 2
+
+
+def test_mixed_is_deterministic_given_the_seed():
+    def build(seed):
+        return MIXED.build(MIX_LENGTHS, MIX_SOURCES, NumpyRng(seed))
+
+    assert build(7) == build(7) and build(7) != build(8)
+
+

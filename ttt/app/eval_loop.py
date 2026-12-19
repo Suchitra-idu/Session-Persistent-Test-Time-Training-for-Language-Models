@@ -1,0 +1,208 @@
+"""Held-out perplexity under four regimes, and the gap decomposition over them.
+
+Snapshots the carry it found and puts it back, so firing this mid-training is a
+no-op against the loop that called it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping, Sequence
+
+from ttt.app.data_pipeline import Doc
+from ttt.core import metrics, schedule
+from ttt.core.metrics import SourceSummary
+from ttt.core.types import (
+    COLD_CARRY,
+    COLD_CARRY_OFF,
+    FRESH,
+    LORA_ONLY,
+    EvalRow,
+    PplRow,
+    SliceRow,
+)
+from ttt.ports.compute import Compute
+from ttt.ports.fast_weights import FastWeights
+
+# (regime, evolve, reset between slices, lora). `fresh` is the only regime with
+# LoRA off: every other regime, `lora_only` included, is the trained model as-is.
+PASSES = (
+    (COLD_CARRY, True, False, True),
+    (COLD_CARRY_OFF, True, True, True),
+    (LORA_ONLY, False, False, True),
+    (FRESH, False, False, False),
+)
+
+
+@dataclass(frozen=True)
+class EvalReport:
+    rows: tuple[EvalRow, ...]
+    metrics: Mapping[str, float]
+    summaries: tuple[SourceSummary, ...]
+    slices: tuple[SliceRow, ...] = ()
+
+
+def evaluate(
+    *,
+    docs: Sequence[Doc],
+    compute: Compute,
+    fast_weights: FastWeights,
+    n_slices: int,
+) -> EvalReport:
+    if not docs:
+        return EvalReport(rows=(), metrics={}, summaries=())
+
+    restore = fast_weights.snapshot()
+    try:
+        rows, slices = _measure_all(docs, compute, fast_weights, n_slices)
+    finally:
+        fast_weights.set_mode(evolve=True, session=True)
+        fast_weights.reset_carry()
+        fast_weights.install(restore)
+
+    return EvalReport(
+        rows=rows,
+        metrics={**_aggregate(rows), **carry_by_position(slices)},
+        summaries=metrics.summarise_by_source(rows),
+        slices=slices,
+    )
+
+
+def _measure_all(
+    docs, compute, fast_weights, n_slices
+) -> tuple[tuple[EvalRow, ...], tuple[SliceRow, ...]]:
+    rows: list[EvalRow] = []
+    slices: list[SliceRow] = []
+    for doc in docs:
+        for regime, evolve, reset_between, lora in PASSES:
+            measured = _measure(
+                doc,
+                compute=compute,
+                fast_weights=fast_weights,
+                n_slices=n_slices,
+                evolve=evolve,
+                reset_between=reset_between,
+                lora=lora,
+            )
+            rows.append(_row(doc, regime, measured))
+            slices.extend(_slice_rows(doc, regime, measured))
+    return tuple(rows), tuple(slices)
+
+
+def _measure(
+    doc: Doc, *, compute, fast_weights, n_slices, evolve, reset_between, lora
+) -> tuple[PplRow, ...]:
+    fast_weights.set_mode(evolve=evolve, session=True)
+    fast_weights.reset_carry()
+
+    rows: list[PplRow] = []
+    for start, end in schedule.equal_token_slices(doc.n_tokens, n_slices):
+        loss = compute.eval_loss(doc.token_ids[start:end], lora=lora)
+        fast_weights.advance_carry()
+        rows.append(
+            PplRow(
+                n_tokens=end - start,
+                ppl=metrics.perplexity(loss),
+                state_ratio=fast_weights.state_ratio(),
+            )
+        )
+        if reset_between:
+            fast_weights.reset_carry()
+    return tuple(rows)
+
+
+def _row(doc: Doc, regime: str, measured: Sequence[PplRow]) -> EvalRow:
+    return EvalRow(
+        doc_idx=doc.index,
+        source=doc.source,
+        regime=regime,
+        n_tokens=sum(row.n_tokens for row in measured),
+        ppl=metrics.token_weighted_ppl(measured),
+        state_ratio_final=measured[-1].state_ratio if measured else 0.0,
+    )
+
+
+def _slice_rows(doc: Doc, regime: str, measured: Sequence[PplRow]) -> tuple[SliceRow, ...]:
+    return tuple(
+        SliceRow(
+            doc_idx=doc.index,
+            source=doc.source,
+            regime=regime,
+            slice_index=index,
+            n_tokens=row.n_tokens,
+            ppl=row.ppl,
+        )
+        for index, row in enumerate(measured)
+    )
+
+
+def _aggregate(rows: Sequence[EvalRow]) -> dict[str, float]:
+    by_regime = _by_regime(rows)
+    cold_carry = _mean(by_regime[COLD_CARRY])
+    cold_carry_off = _mean(by_regime[COLD_CARRY_OFF])
+    lora_only = _mean(by_regime[LORA_ONLY])
+    fresh = _mean(by_regime[FRESH])
+    gaps = metrics.gap_decomposition(
+        fresh=fresh,
+        lora_only=lora_only,
+        cold_carry_off=cold_carry_off,
+        cold_carry=cold_carry,
+    )
+
+    measured = {
+        "eval/carry_ppl": cold_carry,
+        "eval/carry_off_ppl": cold_carry_off,
+        "eval/lora_only_ppl": lora_only,
+        "eval/fresh_ppl": fresh,
+        "eval/gap_lora": gaps.lora,
+        "eval/gap_within": gaps.within,
+        "eval/gap_between": gaps.between,
+        "eval/gap_total": gaps.total,
+        "eval/state_ratio_final": _mean_state_ratio(by_regime[COLD_CARRY]),
+    }
+    return measured
+
+
+CARRY_GAIN_SLICE = "eval/carry_gain_slice_{}"
+CARRY_GAIN_TREND = "eval/carry_gain_trend"
+
+
+def carry_by_position(slices: Sequence[SliceRow]) -> dict[str, float]:
+    """Carried against reset at each slice index after the first, pooled over
+    documents, plus the last third of slices minus the first third. A carry
+    that accumulates something useful about the document rises with position."""
+    def ppl_at(regime: str, index: int) -> list[float]:
+        return [r.ppl for r in slices if r.regime == regime and r.slice_index == index]
+
+    later = sorted({r.slice_index for r in slices if r.regime == COLD_CARRY and r.slice_index > 0})
+    gains = {
+        index: metrics.geometric_mean_ppl(ppl_at(COLD_CARRY_OFF, index))
+        - metrics.geometric_mean_ppl(ppl_at(COLD_CARRY, index))
+        for index in later
+    }
+    out = {CARRY_GAIN_SLICE.format(index): gain for index, gain in gains.items()}
+    third = len(later) // 3
+    if third:
+        early, late = later[:third], later[-third:]
+        out[CARRY_GAIN_TREND] = (
+            sum(gains[i] for i in late) / third - sum(gains[i] for i in early) / third
+        )
+    return out
+
+
+def _by_regime(rows: Sequence[EvalRow]) -> dict[str, list[EvalRow]]:
+    grouped: dict[str, list[EvalRow]] = {regime: [] for regime, *_ in PASSES}
+    for row in rows:
+        grouped[row.regime].append(row)
+    return grouped
+
+
+def _mean(rows: Sequence[EvalRow]) -> float:
+    """Documents weigh equally in the aggregate; slices weigh by tokens."""
+    return metrics.geometric_mean_ppl([row.ppl for row in rows])
+
+
+def _mean_state_ratio(rows: Sequence[EvalRow]) -> float:
+    if not rows:
+        return 0.0
+    return sum(row.state_ratio_final for row in rows) / len(rows)

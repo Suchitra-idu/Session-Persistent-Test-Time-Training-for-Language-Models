@@ -1,0 +1,3 @@
+run,n_sources,spearman_rho_within_vs_base_ppl
+Hebbian,6,0.2000
+Delta,6,0.0857
